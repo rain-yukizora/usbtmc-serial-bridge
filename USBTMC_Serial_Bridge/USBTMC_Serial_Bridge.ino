@@ -10,14 +10,13 @@
  *   - SCPI messages received over USBTMC *or* CDC are forwarded to
  *     the instrument on Serial1 (UART0, GP0=TX / GP1=RX, via an
  *     external RS-232C level converter such as MAX3232).
- *   - If a forwarded message contains '?', the bridge waits for the
- *     instrument's reply (terminated by '\n') and returns it to the
- *     side the command came from (USBTMC -> USBTMC, CDC -> CDC).
- *     A USBTMC message without '?' is also given a short reply
- *     window (500 ms): proprietary instruments answer query-style
- *     commands that carry no '?', and a reply starting within the
- *     window is returned to USBTMC. If nothing arrives, the command
- *     completes as send-only. CDC messages without '?' stay
+ *   - Replies return to the side the command came from (USBTMC ->
+ *     USBTMC, CDC -> CDC). A CDC reply ends at '\n'. A USBTMC reply
+ *     is collected whole, with or without '?': '\n' inside it is
+ *     data and the reply ends after a 500 ms no-data gap, so
+ *     multi-line proprietary replies come back as one message. A
+ *     '?'-less USBTMC command whose reply never starts within
+ *     500 ms completes as send-only; CDC messages without '?' stay
  *     send-only (their replies reach the CDC port as unsolicited
  *     data anyway).
  *   - The line terminator is forwarded as sent: a message ending
@@ -100,10 +99,12 @@
 // Reply collection limits / timing (ms)
 #define REPLY_TIMEOUT_MS 5000 // give up waiting for a reply
 #define REPLY_GAP_MS 1000     // no-data gap that ends a reply lacking '\n'
-#define MAYBE_REPLY_WINDOW_MS 500 // after a send-only USBTMC command, a
-                                  // reply that starts within this window
-                                  // is routed back to USBTMC
-#define MAYBE_REPLY_GAP_MS 500    // no-data gap that ends such a reply
+#define USBTMC_REPLY_WINDOW_MS 500 // after a '?'-less USBTMC command, a
+                                   // reply that starts within this
+                                   // window is routed back to USBTMC
+#define USBTMC_REPLY_GAP_MS 500    // no-data gap that ends a reply to
+                                   // a USBTMC command ('\n' alone does
+                                   // not: replies may span lines)
 #define UART_BUF_SIZE 512     // matches the USBTMC response buffer
 
 // Onboard (monochrome) LED: serial activity indicator. It blinks with
@@ -778,7 +779,7 @@ static void forwardToInstrument(const char *msg, ReplyTarget target,
   } else if (target == TGT_USBTMC) {
     // Send-only USBTMC command. Proprietary instruments also answer
     // commands that carry no '?' (their query form), so hold the
-    // route briefly: a reply that starts within MAYBE_REPLY_WINDOW_MS
+    // route briefly: a reply that starts within USBTMC_REPLY_WINDOW_MS
     // is collected and returned to USBTMC (see uartTask()); if
     // nothing arrives, the command completes silently, exactly like
     // a plain send-only message before.
@@ -839,6 +840,19 @@ static void dispatchPending(void) {
   forwardToInstrument(msg, target, term);
 }
 
+// Normalise the tail of a collected USBTMC reply: drop one trailing
+// '\n' and any trailing '\r'. finishReply() re-terminates the reply
+// the way the command was terminated; line breaks inside the reply
+// are kept.
+static void stripTmcReplyTail(void) {
+  if (g_reply_len > 0 && g_reply[g_reply_len - 1] == '\n') {
+    g_reply_len--;
+  }
+  while (g_reply_len > 0 && g_reply[g_reply_len - 1] == '\r') {
+    g_reply_len--;
+  }
+}
+
 static void uartTask(void) {
   while (Serial1.available()) {
     char c = (char)Serial1.read();
@@ -848,22 +862,18 @@ static void uartTask(void) {
       if (g_reply_stream) {
         Serial.write((uint8_t)c); // CDC reply, echoed as it arrives
       }
-      if (c == '\n') {
-        if (g_target == TGT_CDC) {
-          // A reply to the CDC channel is passed through with its
-          // terminator: keep the '\n' (a '\r' before it is already
-          // in the buffer).
-          if (g_reply_len < sizeof(g_reply)) {
-            g_reply[g_reply_len++] = c;
-          }
-        } else {
-          // strip a trailing '\r' (reply may be "\r\n"-terminated)
-          while (g_reply_len > 0 && g_reply[g_reply_len - 1] == '\r') {
-            g_reply_len--;
-          }
+      if (c == '\n' && g_target == TGT_CDC) {
+        // A reply to the CDC channel ends at '\n' and is passed
+        // through with its terminator: keep the '\n' (a '\r' before
+        // it is already in the buffer).
+        if (g_reply_len < sizeof(g_reply)) {
+          g_reply[g_reply_len++] = c;
         }
         finishReply();
       } else if (g_reply_len < sizeof(g_reply)) {
+        // A USBTMC reply is collected whole: '\n' is ordinary data
+        // here (proprietary replies may span several lines); the
+        // no-data gap in the check below ends the reply.
         g_reply[g_reply_len++] = c;
       }
       // overflow bytes are dropped; the reply is truncated
@@ -892,19 +902,19 @@ static void uartTask(void) {
 
   if (g_waiting) {
     uint32_t now = millis();
-    uint32_t gap = g_maybe_reply ? MAYBE_REPLY_GAP_MS : REPLY_GAP_MS;
+    uint32_t gap = (g_target == TGT_USBTMC) ? USBTMC_REPLY_GAP_MS
+                                            : REPLY_GAP_MS;
     if (g_reply_len > 0 && (now - g_last_rx) >= gap) {
-      // No terminator, but the instrument has gone quiet: deliver
-      // what we have (trailing '\r' stripped for a USBTMC reply;
-      // a CDC reply is passed through exactly as received).
-      if (g_target != TGT_CDC) {
-        while (g_reply_len > 0 && g_reply[g_reply_len - 1] == '\r') {
-          g_reply_len--;
-        }
+      // The instrument has gone quiet: deliver what we have. A
+      // USBTMC reply is re-terminated by finishReply(), so drop its
+      // trailing terminator here; a CDC reply is passed through
+      // exactly as received.
+      if (g_target == TGT_USBTMC) {
+        stripTmcReplyTail();
       }
       finishReply();
     } else if (g_maybe_reply && g_reply_len == 0 &&
-               (now - g_query_start) >= MAYBE_REPLY_WINDOW_MS) {
+               (now - g_query_start) >= USBTMC_REPLY_WINDOW_MS) {
       // No reply to the send-only USBTMC command within the window:
       // complete it silently (nothing is sent back) and free the
       // route. Later instrument data is unsolicited again.
@@ -919,6 +929,9 @@ static void uartTask(void) {
       dispatchPending();
     } else if ((now - g_query_start) >= REPLY_TIMEOUT_MS) {
       if (g_reply_len > 0) {
+        if (g_target == TGT_USBTMC) {
+          stripTmcReplyTail();
+        }
         finishReply();
       } else {
         abandonReply("timeout, no data");
