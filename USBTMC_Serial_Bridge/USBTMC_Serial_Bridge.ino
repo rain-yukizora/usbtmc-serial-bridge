@@ -13,7 +13,13 @@
  *   - If a forwarded message contains '?', the bridge waits for the
  *     instrument's reply (terminated by '\n') and returns it to the
  *     side the command came from (USBTMC -> USBTMC, CDC -> CDC).
- *     Messages without '?' are send-only.
+ *     A USBTMC message without '?' is also given a short reply
+ *     window (500 ms): proprietary instruments answer query-style
+ *     commands that carry no '?', and a reply starting within the
+ *     window is returned to USBTMC. If nothing arrives, the command
+ *     completes as send-only. CDC messages without '?' stay
+ *     send-only (their replies reach the CDC port as unsolicited
+ *     data anyway).
  *   - The line terminator is forwarded as sent: a message ending
  *     in "\r\n" reaches the instrument with "\r\n", likewise "\n"
  *     or "\r". A message with no terminator (common over USBTMC)
@@ -89,11 +95,15 @@
 
 // VID 0xCAFE / PID 0x4022 are TinyUSB demo IDs - fine for the bench,
 // NOT for a product. Get your own VID/PID before shipping anything.
-#define BRIDGE_IDN "AmagasaLaboratory,USBTMC-Serial-Bridge,000001,1.0.0"
+#define BRIDGE_IDN "AmagasaLaboratory,USBTMC-Serial-Bridge,000001,1.0.1"
 
 // Reply collection limits / timing (ms)
 #define REPLY_TIMEOUT_MS 5000 // give up waiting for a reply
 #define REPLY_GAP_MS 1000     // no-data gap that ends a reply lacking '\n'
+#define MAYBE_REPLY_WINDOW_MS 500 // after a send-only USBTMC command, a
+                                  // reply that starts within this window
+                                  // is routed back to USBTMC
+#define MAYBE_REPLY_GAP_MS 500    // no-data gap that ends such a reply
 #define UART_BUF_SIZE 512     // matches the USBTMC response buffer
 
 // Onboard (monochrome) LED: serial activity indicator. It blinks with
@@ -611,6 +621,10 @@ static bool g_reply_stream = false;  // the in-flight CDC reply is
                                      // the query starts; LOG OFF only)
 static uint32_t g_led_last_activity = 0; // last UART TX/RX time (ms)
 static void ledActivity(uint32_t now) { g_led_last_activity = now; }
+static bool g_maybe_reply = false;   // the in-flight wait belongs to a
+                                     // send-only USBTMC command: a reply
+                                     // is optional and is only accepted
+                                     // if it starts within the window
 static char g_reply[UART_BUF_SIZE];
 static size_t g_reply_len = 0;
 static uint32_t g_query_start = 0;
@@ -681,6 +695,7 @@ static void finishReply(void) {
     g_tmc_cmd_open = false;
   }
   g_waiting = false;
+  g_maybe_reply = false;
   g_reply_stream = false;
   g_target = TGT_NONE;
   g_reply_len = 0;
@@ -700,6 +715,7 @@ static void abandonReply(const char *why) {
     g_tmc_cmd_open = false;
   }
   g_waiting = false;
+  g_maybe_reply = false;
   g_reply_stream = false;
   g_target = TGT_NONE;
   g_reply_len = 0;
@@ -752,6 +768,7 @@ static void forwardToInstrument(const char *msg, ReplyTarget target,
   }
   if (is_query) {
     g_waiting = true;
+    g_maybe_reply = false;
     g_target = target;
     g_query_term = term;
     g_reply_stream = (target == TGT_CDC && !logEnabled());
@@ -759,8 +776,20 @@ static void forwardToInstrument(const char *msg, ReplyTarget target,
     g_query_start = millis();
     g_last_rx = g_query_start;
   } else if (target == TGT_USBTMC) {
-    usbtmcDiscardCommand(); // send-only: completes the USBTMC message
-    g_tmc_cmd_open = false;
+    // Send-only USBTMC command. Proprietary instruments also answer
+    // commands that carry no '?' (their query form), so hold the
+    // route briefly: a reply that starts within MAYBE_REPLY_WINDOW_MS
+    // is collected and returned to USBTMC (see uartTask()); if
+    // nothing arrives, the command completes silently, exactly like
+    // a plain send-only message before.
+    g_waiting = true;
+    g_maybe_reply = true;
+    g_target = target;
+    g_query_term = term;
+    g_reply_stream = false;
+    g_reply_len = 0;
+    g_query_start = millis();
+    g_last_rx = g_query_start;
   }
 }
 
@@ -863,7 +892,8 @@ static void uartTask(void) {
 
   if (g_waiting) {
     uint32_t now = millis();
-    if (g_reply_len > 0 && (now - g_last_rx) >= REPLY_GAP_MS) {
+    uint32_t gap = g_maybe_reply ? MAYBE_REPLY_GAP_MS : REPLY_GAP_MS;
+    if (g_reply_len > 0 && (now - g_last_rx) >= gap) {
       // No terminator, but the instrument has gone quiet: deliver
       // what we have (trailing '\r' stripped for a USBTMC reply;
       // a CDC reply is passed through exactly as received).
@@ -873,6 +903,20 @@ static void uartTask(void) {
         }
       }
       finishReply();
+    } else if (g_maybe_reply && g_reply_len == 0 &&
+               (now - g_query_start) >= MAYBE_REPLY_WINDOW_MS) {
+      // No reply to the send-only USBTMC command within the window:
+      // complete it silently (nothing is sent back) and free the
+      // route. Later instrument data is unsolicited again.
+      if (logEnabled()) {
+        Serial.println("Bridge: no reply to send-only command");
+      }
+      usbtmcDiscardCommand();
+      g_tmc_cmd_open = false;
+      g_waiting = false;
+      g_maybe_reply = false;
+      g_target = TGT_NONE;
+      dispatchPending();
     } else if ((now - g_query_start) >= REPLY_TIMEOUT_MS) {
       if (g_reply_len > 0) {
         finishReply();
